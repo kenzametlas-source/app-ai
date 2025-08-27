@@ -1,283 +1,190 @@
-// État global de l'application
-let messages = [];
-let isTyping = false;
+const el = {
+  box: document.getElementById('messagesContainer'),
+  empty: document.getElementById('emptyState'),
+  input: document.getElementById('messageInput'),
+  send: document.getElementById('sendBtn'),
+};
 
-// Éléments DOM
-const messagesContainer = document.getElementById("messagesContainer");
-const messageInput = document.getElementById("messageInput");
-const sendBtn = document.getElementById("sendBtn");
+const STORAGE_KEY = 'chat_history_messages_v1';
+let history = loadHistory(); // [{role, content, ts}, ...]
 
-// Initialisation
-document.addEventListener("DOMContentLoaded", function () {
-  loadChatHistory();
-  setupEventListeners();
-  renderMessages();
-});
+init();
 
-function setupEventListeners() {
-  // Auto-resize du textarea
-  messageInput.addEventListener("input", function () {
-    this.style.height = "auto";
-    this.style.height = Math.min(this.scrollHeight, 120) + "px";
+function init() {
+  el.input.addEventListener('input', onInput);
+  el.input.addEventListener('keydown', onKeyDown);
+  el.send.addEventListener('click', sendMessage);
 
-    // Activer/désactiver le bouton send
-    sendBtn.disabled = this.value.trim() === "";
-  });
+  if (history.length) {
+    el.empty?.remove();
+    history.forEach(m => renderMessage(m.role, m.content, m.ts));
+    scrollToBottom();
+  }
+  updateSendState();
+}
 
-  // Gestion des touches
-  messageInput.addEventListener("keydown", function (e) {
-    if (e.key === "Enter") {
-      if (e.shiftKey) {
-        // Shift+Enter = nouvelle ligne
-        return;
-      } else {
-        // Enter = envoyer
-        e.preventDefault();
-        if (!sendBtn.disabled) {
-          sendMessage();
-        }
-      }
-    }
-  });
+function onInput() {
+  autoResize(el.input);
+  updateSendState();
+}
 
-  // Focus automatique
-  messageInput.focus();
+function onKeyDown(e) {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendMessage();
+  }
+}
+
+function updateSendState() {
+  el.send.disabled = !el.input.value.trim();
+}
+
+function autoResize(t) {
+  t.style.height = '24px';
+  t.style.height = Math.min(t.scrollHeight, 120) + 'px';
 }
 
 function sendSuggestedMessage(text) {
-  messageInput.value = text;
-  messageInput.style.height = "auto";
-  messageInput.style.height = Math.min(messageInput.scrollHeight, 120) + "px";
-  sendBtn.disabled = false;
+  el.input.value = text;
+  updateSendState();
   sendMessage();
 }
 
 async function sendMessage() {
-  const text = messageInput.value.trim();
-  if (!text || isTyping) return;
+  const text = el.input.value.trim();
+  if (!text) return;
 
-  // Ajouter le message utilisateur
-  const userMessage = {
-    role: "user",
-    content: text,
-    timestamp: new Date(),
-  };
+  // clear input
+  el.input.value = '';
+  updateSendState();
+  autoResize(el.input);
 
-  messages.push(userMessage);
-  messageInput.value = "";
-  messageInput.style.height = "auto";
-  sendBtn.disabled = true;
+  // remove empty state on first message
+  if (el.empty) { el.empty.remove(); el.empty = null; }
 
-  renderMessages();
-  showTypingIndicator();
+  push('user', text);
+  const stopTyping = showTyping();
 
   try {
-    // Appel API
-    const response = await callAI(messages);
-
-    // Ajouter la réponse de l'assistant
-    const assistantMessage = {
-      role: "assistant",
-      content: response,
-      timestamp: new Date(),
-    };
-
-    messages.push(assistantMessage);
-    hideTypingIndicator();
-    renderMessages();
-    saveChatHistory();
-  } catch (error) {
-    console.error("Erreur lors de l'appel API:", error);
-    hideTypingIndicator();
-
-    // Message d'erreur
-    const errorMessage = {
-      role: "assistant",
-      content: "Désolé, une erreur s'est produite. Veuillez réessayer.",
-      timestamp: new Date(),
-    };
-
-    messages.push(errorMessage);
-    renderMessages();
-    saveChatHistory();
-  }
-
-  messageInput.focus();
-}
-
-async function callAI(messages) {
-  try {
-    const response = await fetch("http://localhost:11434/api/chat", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ messages }),
-    });
-
-    if (!response.ok) {
-      throw new Error("Erreur réseau");
-    }
-
-    const data = await response.json();
-    return data.message || data.response;
-  } catch (error) {
-    // Mock response si l'API n'existe pas
-    const delay = Math.random() * 400 + 800; // 800-1200ms
-
-    await new Promise((resolve) => setTimeout(resolve, delay));
-
-    const lastUserMessage = messages[messages.length - 1];
-    return `Echo: ${lastUserMessage.content}`;
+    const assistantText = await callBackend([...history.map(({role, content}) => ({role, content})), { role:'user', content:text }]);
+    stopTyping();
+    push('assistant', assistantText || '(réponse vide)');
+  } catch (err) {
+    stopTyping();
+    console.error(err);
+    push('assistant', "Oups, l’IA n’a pas répondu. Vérifie que le backend est lancé.");
   }
 }
 
-function showTypingIndicator() {
-  isTyping = true;
-  const typingElement = document.createElement("div");
-  typingElement.className = "message assistant";
-  typingElement.id = "typing-indicator";
-  typingElement.innerHTML = `
-                <div class="typing-indicator">
-                    <div class="typing-dots">
-                        <div class="typing-dot"></div>
-                        <div class="typing-dot"></div>
-                        <div class="typing-dot"></div>
-                    </div>
-                </div>
-            `;
+function renderMessage(role, content, ts = Date.now()) {
+  const row = document.createElement('div');
+  row.className = `message ${role}`;
 
-  messagesContainer.appendChild(typingElement);
+  const bubble = document.createElement('div');
+  bubble.className = 'message-bubble';
+
+  const contentDiv = document.createElement('div');
+  contentDiv.className = 'message-content';
+  contentDiv.innerHTML = renderBasicMarkdown(content);
+
+  const tsDiv = document.createElement('div');
+  tsDiv.className = 'message-timestamp';
+  tsDiv.textContent = new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  bubble.appendChild(contentDiv);
+  row.appendChild(bubble);
+  el.box.appendChild(row);
+  el.box.appendChild(tsDiv);
+
+  history.push({ role, content, ts });
+  saveHistory();
+}
+
+function push(role, text) {
+  renderMessage(role, text);
   scrollToBottom();
 }
 
-function hideTypingIndicator() {
-  isTyping = false;
-  const typingElement = document.getElementById("typing-indicator");
-  if (typingElement) {
-    typingElement.remove();
-  }
-}
+function showTyping() {
+  const wrap = document.createElement('div');
+  wrap.className = 'message assistant';
 
-function renderMessages() {
-  // Si aucun message, afficher l'état vide
-  if (messages.length === 0) {
-    messagesContainer.innerHTML = `
-                    <div class="empty-state">
-                        <h2>Bonjour ! 👋</h2>
-                        <p>Comment puis-je vous aider aujourd'hui ?</p>
-                        <div class="suggested-prompts">
-                            <button class="suggested-prompt" onclick="sendSuggestedMessage('Expliquez-moi le machine learning en termes simples')">
-                                Expliquez-moi le machine learning en termes simples
-                            </button>
-                            <button class="suggested-prompt" onclick="sendSuggestedMessage('Aidez-moi à écrire un email professionnel')">
-                                Aidez-moi à écrire un email professionnel
-                            </button>
-                            <button class="suggested-prompt" onclick="sendSuggestedMessage('Donnez-moi des idées créatives pour un projet')">
-                                Donnez-moi des idées créatives pour un projet
-                            </button>
-                        </div>
-                    </div>
-                `;
-    return;
-  }
-
-  messagesContainer.innerHTML = messages
-    .map((message) => {
-      const formattedTime = formatTimestamp(message.timestamp);
-      const processedContent = processMarkdown(message.content);
-
-      return `
-                    <div class="message ${message.role}" role="listitem">
-                        <div class="message-bubble">
-                            <div class="message-content">${processedContent}</div>
-                            <div class="message-timestamp">${formattedTime}</div>
-                        </div>
-                    </div>
-                `;
-    })
-    .join("");
-
+  const indicator = document.createElement('div');
+  indicator.className = 'typing-indicator';
+  indicator.innerHTML = `
+    <div class="typing-dots">
+      <div class="typing-dot"></div>
+      <div class="typing-dot"></div>
+      <div class="typing-dot"></div>
+    </div>
+  `;
+  wrap.appendChild(indicator);
+  el.box.appendChild(wrap);
   scrollToBottom();
-}
-
-function processMarkdown(text) {
-  // Support Markdown simple
-  return (
-    text
-      // Titres
-      .replace(/^### (.*$)/gm, "<h3>$1</h3>")
-      .replace(/^## (.*$)/gm, "<h2>$1</h2>")
-      .replace(/^# (.*$)/gm, "<h1>$1</h1>")
-
-      // Code blocks
-      .replace(/```([^`]+)```/g, "<pre><code>$1</code></pre>")
-
-      // Inline code
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
-
-      // Bold
-      .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")
-
-      // Italic
-      .replace(/\*(.*?)\*/g, "<em>$1</em>")
-
-      // Listes à puces
-      .replace(/^\* (.*)$/gm, "<li>$1</li>")
-      .replace(/(<li>.*<\/li>)/s, "<ul>$1</ul>")
-
-      // Listes numérotées
-      .replace(/^\d+\. (.*)$/gm, "<li>$1</li>")
-      .replace(/(<li>.*<\/li>)/s, "<ol>$1</ol>")
-
-      // Nouvelles lignes
-      .replace(/\n/g, "<br>")
-  );
-}
-
-function formatTimestamp(timestamp) {
-  const date = new Date(timestamp);
-  return date.toLocaleTimeString("fr-FR", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return () => wrap.remove();
 }
 
 function scrollToBottom() {
-  requestAnimationFrame(() => {
-    messagesContainer.scrollTop = messagesContainer.scrollHeight;
-  });
+  el.box.scrollTo({ top: el.box.scrollHeight, behavior: 'smooth' });
+}
+
+function saveHistory() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(history));
+}
+function loadHistory() {
+  try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch { return []; }
 }
 
 function resetChat() {
-  if (confirm("Êtes-vous sûr de vouloir réinitialiser la conversation ?")) {
-    messages = [];
-    localStorage.removeItem("chat_history");
-    renderMessages();
-    messageInput.focus();
-  }
+  if (!confirm('Effacer la conversation ?')) return;
+  history = [];
+  saveHistory();
+  el.box.innerHTML = '';
+  // recrée l’empty state
+  const empty = document.createElement('div');
+  empty.className = 'empty-state';
+  empty.innerHTML = `
+    <h2>Bonjour ! 👋</h2>
+    <p>Comment puis-je t’aider aujourd’hui ?</p>
+    <div class="suggested-prompts">
+      <button class="suggested-prompt" onclick="sendSuggestedMessage('Explique-moi le machine learning simplement')">Explique-moi le machine learning simplement</button>
+      <button class="suggested-prompt" onclick="sendSuggestedMessage('Aide-moi à écrire un email pro')">Aide-moi à écrire un email pro</button>
+      <button class="suggested-prompt" onclick="sendSuggestedMessage('Idées créatives pour un projet')">Idées créatives pour un projet</button>
+    </div>
+  `;
+  el.box.appendChild(empty);
 }
 
-function saveChatHistory() {
-  try {
-    localStorage.setItem("chat_history", JSON.stringify(messages));
-  } catch (error) {
-    console.warn("Impossible de sauvegarder l'historique:", error);
-  }
+function renderBasicMarkdown(md) {
+  // ultra-light markdown (titres, listes, code bloc)
+  md = md
+    .replace(/```([\s\S]*?)```/g, (m, code) => `<pre><code>${escapeHtml(code)}</code></pre>`)
+    .replace(/^### (.*)$/gim, '<h3>$1</h3>')
+    .replace(/^## (.*)$/gim, '<h2>$1</h2>')
+    .replace(/^# (.*)$/gim, '<h1>$1</h1>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+    .replace(/^- (.*)$/gim, '<li>$1</li>')
+    .replace(/^(?:<li>.*<\/li>\n?)+/gim, m => `<ul>${m}</ul>`)
+    .replace(/\n/g, '<br>');
+  return md;
+}
+function escapeHtml(s) { return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+// === Appel backend ===
+// Attendu: POST /api/chat { messages:[{role,content},...] } -> { content: "..." }
+async function callBackend(messages) {
+  const r = await fetch('http://localhost:11434/api/chat', {
+    method: 'POST',
+    headers: { 'Content-Type':'application/json' },
+    body: JSON.stringify({ messages })
+  });
+  if (!r.ok) throw new Error(await r.text());
+  const data = await r.json();
+  return data?.content || '';
 }
 
-function loadChatHistory() {
-  try {
-    const saved = localStorage.getItem("chat_history");
-    if (saved) {
-      messages = JSON.parse(saved);
-      // Convertir les timestamps en objets Date
-      messages.forEach((msg) => {
-        msg.timestamp = new Date(msg.timestamp);
-      });
-    }
-  } catch (error) {
-    console.warn("Impossible de charger l'historique:", error);
-    messages = [];
-  }
-}
+// expose reset pour le bouton dans le HTML
+window.resetChat = resetChat;
+window.sendSuggestedMessage = sendSuggestedMessage;
+
